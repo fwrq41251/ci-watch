@@ -6,6 +6,8 @@
     <string>local.ci-watch</string>
     <key>CFBundleName</key>
     <string>CI Watch</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundleExecutable</key>
     <string>CIWatch</string>
     <key>CFBundlePackageType</key>
