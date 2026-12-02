@@ -185,13 +185,8 @@ final class Watch: ObservableObject, Identifiable {
         ended = false
         let worker = Process()
         worker.currentDirectoryURL = URL(fileURLWithPath: request.directory, isDirectory: true)
-        worker.executableURL = URL(fileURLWithPath: request.python)
-        guard let script = request.arguments.first else {
-            problem = "监听任务缺少启动参数"
-            ended = true
-            return
-        }
-        worker.arguments = [script, "--request-file", id.path]
+        worker.executableURL = Bundle.main.executableURL
+        worker.arguments = ["--request-file", id.path]
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = request.path
         worker.environment = environment
@@ -343,11 +338,10 @@ final class WatchList: ObservableObject {
     }
 
     private func runCommand(_ arguments: [String], failure: String, completed: @escaping (String?) -> Void) {
-        let script = home.appendingPathComponent(".local/bin/ci-watch")
         let path = "/opt/homebrew/bin:/usr/local/bin:\(home.path)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         DispatchQueue.global(qos: .userInitiated).async {
             let worker = Process()
-            worker.executableURL = script
+            worker.executableURL = Bundle.main.executableURL
             worker.arguments = arguments
             var environment = ProcessInfo.processInfo.environment
             environment["PATH"] = path
@@ -407,6 +401,8 @@ struct MenuView: View {
     @State private var link = ""
     @AppStorage("GitLabHost") private var gitLabHost = ""
     @State private var hostDraft = ""
+    @State private var tokenDraft = ""
+    @State private var credentialError: String?
     @State private var editingHost = false
     @FocusState private var linkFocused: Bool
 
@@ -482,16 +478,31 @@ struct MenuView: View {
                         TextField("例如 gitlab.example.com", text: $hostDraft)
                             .textFieldStyle(.roundedBorder)
                         Button("保存") {
-                            gitLabHost = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let host = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            do {
+                                if !tokenDraft.isEmpty { try GitLabCredentials.save(tokenDraft, host: host) }
+                                guard try GitLabCredentials.load(host: host) != nil else {
+                                    credentialError = "请输入 GitLab 访问令牌"
+                                    return
+                                }
+                            } catch {
+                                credentialError = error.localizedDescription
+                                return
+                            }
+                            gitLabHost = host
+                            tokenDraft = ""
+                            credentialError = nil
                             editingHost = false
                             watches.sync()
                         }
                         .disabled(hostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                                   hostDraft.contains("/") || hostDraft.contains(" "))
                     }
-                    Text("请先使用 glab 登录该主机。")
+                    SecureField("GitLab 访问令牌（保存到钥匙串）", text: $tokenDraft)
+                        .textFieldStyle(.roundedBorder)
+                    Text(credentialError ?? "需要具有 read_api 权限的访问令牌。")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(credentialError == nil ? Color.secondary : Color.red)
                 }
             }
 
@@ -893,7 +904,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+@main
+struct CIWatchMain {
+    static func main() {
+        if NativeWorker.runIfRequested() { return }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
