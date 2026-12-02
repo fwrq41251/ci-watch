@@ -297,7 +297,9 @@ enum NativeWorker {
                 output["branch"] = branch ?? pipeline["ref"]
                 output["title"] = title
                 output["url"] = pipeline["web_url"]
+                output["started_at"] = pipeline["started_at"]
                 output["finished_at"] = pipeline["finished_at"]
+                output["duration"] = pipeline["duration"]
                 if let sha = pipeline["sha"] as? String { output["commit"] = String(sha.prefix(12)) }
                 var statusOutput = output
                 statusOutput["status_only"] = true

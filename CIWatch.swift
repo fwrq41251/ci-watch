@@ -10,7 +10,9 @@ struct Snapshot: Decodable {
     let url: URL?
     let title: String?
     let finished: Int?
+    let startedAt: String?
     let finishedAt: String?
+    let duration: TimeInterval?
     let total: Int?
     let active: [String]?
     let message: String?
@@ -21,7 +23,8 @@ struct Snapshot: Decodable {
     let statusOnly: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case status, branch, commit, pipeline, url, title, finished, total, active, message
+        case status, branch, commit, pipeline, url, title, finished, total, active, message, duration
+        case startedAt = "started_at"
         case finishedAt = "finished_at"
         case testsFinished = "tests_finished"
         case testsTotal = "tests_total"
@@ -29,6 +32,43 @@ struct Snapshot: Decodable {
         case testsPartial = "tests_partial"
         case statusOnly = "status_only"
     }
+
+    var finishedDate: Date? { Self.parseDate(finishedAt) }
+
+    var runningSince: Date? {
+        guard status == "running" || status == "canceling" else { return nil }
+        return Self.parseDate(startedAt)
+    }
+
+    var finalDuration: TimeInterval? {
+        guard ["success", "failed", "canceled", "skipped"].contains(status) else { return nil }
+        if let start = Self.parseDate(startedAt), let finish = finishedDate, finish >= start {
+            return finish.timeIntervalSince(start)
+        }
+        return duration.flatMap { $0 >= 0 ? $0 : nil }
+    }
+
+    static func durationText(_ duration: TimeInterval) -> String {
+        let seconds = Int(duration.rounded(.down))
+        let hours = seconds / 3600
+        let minutes = seconds / 60 % 60
+        let remainder = seconds % 60
+        if hours > 0 { return "\(hours) 小时 \(minutes) 分 \(remainder) 秒" }
+        if minutes > 0 { return "\(minutes) 分 \(remainder) 秒" }
+        return "\(remainder) 秒"
+    }
+
+    private static func parseDate(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        return fractionalDate.date(from: value) ?? date.date(from: value)
+    }
+
+    private static let date = ISO8601DateFormatter()
+    private static let fractionalDate: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        return formatter
+    }()
 
     var label: String {
         switch status {
@@ -69,21 +109,15 @@ struct PipelineResult {
         guard snapshot.status == "success" || snapshot.status == "failed",
               let pipeline = snapshot.pipeline,
               let url = snapshot.url,
-              let finishedAt = snapshot.finishedAt,
-              let finished = Self.fractionalDate.date(from: finishedAt) ?? Self.date.date(from: finishedAt),
+              let finished = snapshot.finishedDate,
               finished.timeIntervalSince1970 >= (added ?? request.added) else { return nil }
         identifier = "\(url.absoluteString)|\(snapshot.status)|\(finished.timeIntervalSince1970)"
         title = "GitLab CI · \(snapshot.label)"
-        body = "\(snapshot.title ?? snapshot.branch ?? request.title) · #\(pipeline)"
+        let elapsed = snapshot.finalDuration.map { " · 耗时 \(Snapshot.durationText($0))" } ?? ""
+        body = "\(snapshot.title ?? snapshot.branch ?? request.title) · #\(pipeline)\(elapsed)"
         self.url = url
     }
 
-    private static let date = ISO8601DateFormatter()
-    private static let fractionalDate: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions.insert(.withFractionalSeconds)
-        return formatter
-    }()
 }
 
 final class ResultNotifications: NSObject, UNUserNotificationCenterDelegate {
@@ -262,7 +296,9 @@ final class Watch: ObservableObject, Identifiable {
         problem = update.message
         if !retrying && update.status != "error" {
             if update.statusOnly != true || snapshot?.pipeline != update.pipeline ||
-                snapshot?.url != update.url || snapshot?.status != update.status {
+                snapshot?.url != update.url || snapshot?.status != update.status ||
+                snapshot?.startedAt != update.startedAt || snapshot?.finishedAt != update.finishedAt ||
+                snapshot?.duration != update.duration {
                 snapshot = update
             }
             if let result = PipelineResult(snapshot: update, request: request, added: notificationAdded) {
@@ -632,6 +668,13 @@ struct WatchView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(status.tint.opacity(0.13), in: Capsule())
+                if let start = snapshot?.runningSince {
+                    TimelineView(.periodic(from: start, by: 1)) { context in
+                        elapsedLabel(max(0, context.date.timeIntervalSince(start)))
+                    }
+                } else if let duration = snapshot?.finalDuration {
+                    elapsedLabel(duration)
+                }
                 if let pipeline = snapshot?.pipeline {
                     Text("#\(String(pipeline))")
                 }
@@ -698,6 +741,13 @@ struct WatchView: View {
                 .strokeBorder(Color.primary.opacity(0.09))
                 .allowsHitTesting(false)
         }
+    }
+
+    private func elapsedLabel(_ duration: TimeInterval) -> some View {
+        Label(Snapshot.durationText(duration), systemImage: "clock")
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("耗时 \(Snapshot.durationText(duration))")
     }
 
     private func progressCaption(_ snapshot: Snapshot?) -> some View {
