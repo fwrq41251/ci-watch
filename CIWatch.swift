@@ -84,6 +84,7 @@ struct Snapshot: Decodable {
         case "canceled": return "流水线已取消"
         case "canceling": return "正在取消流水线"
         case "skipped": return "流水线已跳过"
+        case "closed": return "MR 已关闭"
         default: return status
         }
     }
@@ -195,17 +196,17 @@ final class Watch: ObservableObject, Identifiable {
     @Published private(set) var retrying = false
     @Published private(set) var ended = false
     private let notifications: ResultNotifications
-    private let onSuccess: (Watch) -> Void
+    private let onFinished: (Watch) -> Void
     private let onUpdate: (Watch) -> Void
     private(set) var notificationAdded: Double
     private var process: Process?
 
     init(file: URL, request: WatchRequest, notifications: ResultNotifications,
-         onSuccess: @escaping (Watch) -> Void, onUpdate: @escaping (Watch) -> Void) {
+         onFinished: @escaping (Watch) -> Void, onUpdate: @escaping (Watch) -> Void) {
         id = file
         self.request = request
         self.notifications = notifications
-        self.onSuccess = onSuccess
+        self.onFinished = onFinished
         self.onUpdate = onUpdate
         let stored = UserDefaults.standard.object(forKey: "NotificationStart:\(file.path)") as? Double
         self.notificationAdded = min(request.added, stored ?? request.added)
@@ -263,8 +264,8 @@ final class Watch: ObservableObject, Identifiable {
                 self.process = nil
                 self.ended = true
                 self.retrying = false
-                if exitCode == 0 && self.snapshot?.status == "success" {
-                    self.onSuccess(self)
+                if exitCode == 0 && ["success", "closed"].contains(self.snapshot?.status ?? "") {
+                    self.onFinished(self)
                     return
                 }
                 guard self.problem == nil, exitCode != 0 else { return }
@@ -317,8 +318,7 @@ final class WatchList: ObservableObject {
     @Published private(set) var syncing = false
     @Published private(set) var syncError: String?
     private let home = FileManager.default.homeDirectoryForCurrentUser
-    private let tasks = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/CI Watch/Tasks", isDirectory: true)
+    private let tasks = NativeWorker.taskDirectory
 
     func refresh() {
         let files: [URL]
@@ -333,7 +333,7 @@ final class WatchList: ObservableObject {
         let incoming = files.filter { !known.contains($0) }.compactMap { file -> Watch? in
             guard let data = try? Data(contentsOf: file),
                   let request = try? JSONDecoder().decode(WatchRequest.self, from: data) else { return nil }
-            return Watch(file: file, request: request, notifications: notifications, onSuccess: { [weak self] watch in
+            return Watch(file: file, request: request, notifications: notifications, onFinished: { [weak self] watch in
                 guard let self, self.watched.contains(where: { $0 === watch }) else { return }
                 self.remove(watch)
             }, onUpdate: { [weak self] watch in self?.reconcileDuplicates(for: watch) })
@@ -819,7 +819,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let watches = WatchList()
     private lazy var panel = makePanel()
     private var statusItem: NSStatusItem?
-    private var refreshTimer: Timer?
+    private var taskDirectorySource: DispatchSourceFileSystemObject?
+    private var taskDirectoryRetry: Timer?
     private var syncTimer: Timer?
     private var outsideClickMonitor: Any?
     private var pasteMonitor: Any?
@@ -841,14 +842,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(statusItemClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
-        watches.refresh()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.watches.refresh() }
-        RunLoop.main.add(timer, forMode: .common)
-        refreshTimer = timer
+        observeTaskDirectory()
         let sync = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.watches.sync() }
         RunLoop.main.add(sync, forMode: .common)
         syncTimer = sync
         watches.sync()
+    }
+
+    private func observeTaskDirectory() {
+        taskDirectorySource?.cancel()
+        taskDirectorySource = nil
+        let directory = NativeWorker.taskDirectory
+        let descriptor: Int32
+        do {
+            try NativeWorker.prepareTaskDirectory(directory)
+            descriptor = open(directory.path, O_EVTONLY | O_CLOEXEC)
+        } catch {
+            descriptor = -1
+        }
+        guard descriptor >= 0 else {
+            if taskDirectoryRetry == nil {
+                let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+                    self?.observeTaskDirectory()
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                taskDirectoryRetry = timer
+            }
+            watches.refresh()
+            return
+        }
+        taskDirectoryRetry?.invalidate()
+        taskDirectoryRetry = nil
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor, eventMask: [.write, .delete, .rename, .revoke], queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, let events = self.taskDirectorySource?.data else { return }
+            if !events.intersection([.delete, .rename, .revoke]).isEmpty {
+                self.observeTaskDirectory()
+            } else {
+                self.watches.refresh()
+            }
+        }
+        source.setCancelHandler { close(descriptor) }
+        taskDirectorySource = source
+        source.resume()
+        watches.refresh()
     }
 
     private func makePanel() -> WatchPanel {
@@ -948,7 +987,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
         }
-        refreshTimer?.invalidate()
+        taskDirectorySource?.cancel()
+        taskDirectoryRetry?.invalidate()
         syncTimer?.invalidate()
         watches.stop()
     }

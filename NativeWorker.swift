@@ -116,6 +116,36 @@ final class GitLab {
     }
 
     func fetch(_ path: String, query: [String: String] = [:], range: String? = nil) throws -> (Data, HTTPURLResponse) {
+        let request = try makeRequest(path, query: query, range: range)
+        return try waitForRequest { complete in
+            session.dataTask(with: request) { data, response, error in
+                complete(Result {
+                    (data ?? Data(), try Self.check(response, error: error, range: range))
+                })
+            }
+        }
+    }
+
+    func readTrace<ResultValue>(
+        _ path: String, offset: Int, read: (FileHandle, HTTPURLResponse) throws -> ResultValue
+    ) throws -> ResultValue {
+        let range = "\(offset)-"
+        let request = try makeRequest(path, query: [:], range: range)
+        let (handle, response): (FileHandle, HTTPURLResponse) = try waitForRequest { complete in
+            session.downloadTask(with: request) { location, response, error in
+                complete(Result {
+                    let http = try Self.check(response, error: error, range: range)
+                    let file = http.statusCode == 416 ? URL(fileURLWithPath: "/dev/null") : location
+                    guard let file else { throw WorkerError(message: "测试日志下载失败") }
+                    return (try FileHandle(forReadingFrom: file), http)
+                })
+            }
+        }
+        defer { try? handle.close() }
+        return try read(handle, response)
+    }
+
+    private func makeRequest(_ path: String, query: [String: String], range: String?) throws -> URLRequest {
         guard var components = URLComponents(string: "https://\(host)/api/v4/\(path)") else {
             throw WorkerError(message: "无效的 GitLab 主机")
         }
@@ -123,21 +153,36 @@ final class GitLab {
         guard let url = components.url else { throw WorkerError(message: "无法构造 GitLab 请求") }
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue(token, forHTTPHeaderField: "PRIVATE-TOKEN")
-        if let range { request.setValue("bytes=\(range)", forHTTPHeaderField: "Range") }
+        if let range {
+            request.setValue("bytes=\(range)", forHTTPHeaderField: "Range")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
+        return request
+    }
+
+    private static func check(_ response: URLResponse?, error: Error?, range: String?) throws -> HTTPURLResponse {
+        if let error { throw error }
+        guard let response = response as? HTTPURLResponse else {
+            throw WorkerError(message: "无效的 GitLab 响应")
+        }
+        guard (200..<300).contains(response.statusCode) || (range != nil && response.statusCode == 416) else {
+            throw WorkerError(message: "GitLab 请求失败（HTTP \(response.statusCode)）")
+        }
+        return response
+    }
+
+    private func waitForRequest<Value>(
+        _ makeTask: (@escaping (Result<Value, Error>) -> Void) -> URLSessionTask
+    ) throws -> Value {
         let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<(Data, HTTPURLResponse), Error>?
-        session.dataTask(with: request) { data, response, error in
-            defer { semaphore.signal() }
-            if let error { result = .failure(error); return }
-            guard let response = response as? HTTPURLResponse else {
-                result = .failure(WorkerError(message: "无效的 GitLab 响应")); return
-            }
-            guard (200..<300).contains(response.statusCode) || (range != nil && response.statusCode == 416) else {
-                result = .failure(WorkerError(message: "GitLab 请求失败（HTTP \(response.statusCode)）")); return
-            }
-            result = .success((data ?? Data(), response))
-        }.resume()
+        var result: Result<Value, Error>?
+        let task = makeTask {
+            result = $0
+            semaphore.signal()
+        }
+        task.resume()
         guard semaphore.wait(timeout: .now() + 35) == .success, let result else {
+            task.cancel()
             throw WorkerError(message: "GitLab 请求超时")
         }
         return try result.get()
@@ -168,6 +213,144 @@ final class GitLab {
             if batch.count < 100 { return all }
             page += 1
         }
+    }
+}
+
+struct TestTrace {
+    private static let maxLineBytes = 64 * 1024
+    private static let summary = try! NSRegularExpression(
+        pattern: #"\[(?:INFO|WARNING|ERROR)\]\s+Tests run: (\d+), Failures: \d+, Errors: \d+, Skipped: \d+(.*)$"#
+    )
+    private static let color = try! NSRegularExpression(pattern: "\u{001B}\\[[0-9;]*m")
+    private var offset = 0
+    private var pending = Data()
+    private var droppingLine = false
+    private var classes: [String: Int] = [:]
+    private(set) var finalCount: Int?
+    private(set) var finished = false
+
+    var count: Int { finalCount ?? classes.values.reduce(0, +) }
+
+    mutating func update(client: GitLab, path: String, terminal: Bool) throws {
+        let reset = try client.readTrace(path, offset: offset) { file, response in
+            try consumeDownload(file, response: response, terminal: terminal)
+        }
+        if reset {
+            self = TestTrace()
+            try client.readTrace(path, offset: 0) { file, response in
+                _ = try consumeDownload(file, response: response, terminal: terminal)
+            }
+        }
+    }
+
+    mutating func consumeDownload(_ file: FileHandle, response: HTTPURLResponse, terminal: Bool) throws -> Bool {
+        let header = response.value(forHTTPHeaderField: "Content-Range") ?? ""
+        if response.statusCode == 416 {
+            if header.hasPrefix("bytes */"), let actual = UInt64(header.dropFirst(8)), actual < UInt64(offset) {
+                return true
+            }
+            if terminal { consume(Data(), atEnd: true) }
+            return false
+        }
+        let size = try file.seekToEnd()
+        var atEnd = terminal
+        switch response.statusCode {
+        case 200:
+            if size < UInt64(offset) { self = TestTrace() }
+            try file.seek(toOffset: UInt64(offset))
+        case 206:
+            let expected = "bytes \(offset)-"
+            let span = header.dropFirst(expected.count).split(separator: "/", omittingEmptySubsequences: false)
+            guard header.hasPrefix(expected), span.count == 2, size > 0,
+                  let last = UInt64(span[0]), last >= UInt64(offset),
+                  last - UInt64(offset) == size - 1 else {
+                throw WorkerError(message: "测试日志字节范围不连续")
+            }
+            atEnd = terminal && (UInt64(span[1]).map { $0 > 0 && $0 - 1 == last } ?? true)
+            try file.seek(toOffset: 0)
+        default:
+            throw WorkerError(message: "无法读取测试日志")
+        }
+        while let bytes = try file.read(upToCount: 256 * 1024), !bytes.isEmpty {
+            consume(bytes, atEnd: false)
+        }
+        if atEnd { consume(Data(), atEnd: true) }
+        return false
+    }
+
+    mutating func consume(_ bytes: Data, atEnd: Bool) {
+        offset += bytes.count
+        bytes.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            var start = 0
+            for index in buffer.indices where buffer[index] == 10 || buffer[index] == 13 {
+                append(buffer[start..<index])
+                finishLine()
+                start = index + 1
+            }
+            append(buffer[start..<buffer.count])
+        }
+        if atEnd {
+            finishLine()
+            finished = true
+        }
+    }
+
+    private mutating func append(_ bytes: Slice<UnsafeRawBufferPointer>) {
+        guard !droppingLine, !bytes.isEmpty else { return }
+        guard bytes.count <= Self.maxLineBytes - pending.count else {
+            pending.removeAll(keepingCapacity: true)
+            droppingLine = true
+            return
+        }
+        pending.append(contentsOf: bytes)
+    }
+
+    private mutating func finishLine() {
+        defer {
+            pending.removeAll(keepingCapacity: true)
+            droppingLine = false
+        }
+        guard !droppingLine, pending.range(of: Self.summaryMarker) != nil else { return }
+        autoreleasepool {
+            let line = String(decoding: pending, as: UTF8.self)
+            let clean = Self.color.stringByReplacingMatches(
+                in: line, range: NSRange(line.startIndex..., in: line), withTemplate: ""
+            )
+            let range = NSRange(clean.startIndex..., in: clean)
+            guard let match = Self.summary.firstMatch(in: clean, range: range),
+                  let countRange = Range(match.range(at: 1), in: clean),
+                  let suffixRange = Range(match.range(at: 2), in: clean),
+                  let count = Int(clean[countRange]) else { return }
+            let suffix = clean[suffixRange].trimmingCharacters(in: .whitespaces)
+            if let marker = suffix.range(of: "-- in ", options: .backwards) {
+                classes[String(suffix[marker.upperBound...])] = count
+            } else if suffix.isEmpty || suffix.hasPrefix(", Flakes:") || suffix.hasPrefix("<<<") {
+                finalCount = count
+                classes.removeAll()
+            }
+        }
+    }
+
+    private static let summaryMarker = Data("Tests run:".utf8)
+}
+
+struct PollPolicy {
+    private(set) var interval: TimeInterval = 15
+    private var failures = 0
+
+    static func isIdle(_ status: String) -> Bool {
+        ["failed", "manual"].contains(status)
+    }
+
+    mutating func observed(_ status: String) {
+        failures = 0
+        interval = Self.isIdle(status) ? 60 : 15
+    }
+
+    mutating func requestFailed() {
+        let delays: [TimeInterval] = [15, 30, 60, 120]
+        interval = delays[failures]
+        failures = min(failures + 1, delays.count - 1)
     }
 }
 
@@ -214,16 +397,33 @@ enum NativeWorker {
 
     static func enqueue(_ value: String) throws {
         let target = try Target(value)
-        try FileManager.default.createDirectory(at: taskDirectory, withIntermediateDirectories: true,
+        guard try !queuedLinks(in: taskDirectory).contains(target.link) else { return }
+        try writeTask(target, in: taskDirectory)
+    }
+
+    static func prepareTaskDirectory(_ directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let existing = try FileManager.default.contentsOfDirectory(at: taskDirectory, includingPropertiesForKeys: nil)
-        for file in existing where file.pathExtension == "json" {
-            if let data = try? Data(contentsOf: file),
-               let task = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let link = task["link"] as? String, (try? Target(link).link) == target.link { return }
-        }
+    }
+
+    private static func queuedLinks(in directory: URL) throws -> Set<String> {
+        try prepareTaskDirectory(directory)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
+                                                                options: [.skipsHiddenFiles])
+        return Set(files.filter { $0.pathExtension == "json" }.compactMap { file in
+            guard let data = try? Data(contentsOf: file),
+                  let task = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let link = task["link"] as? String else { return nil }
+            return try? Target(link).link
+        })
+    }
+
+    private static func writeTask(_ target: Target, in directory: URL) throws {
         let digest = SHA256.hash(data: Data(target.link.utf8)).map { String(format: "%02x", $0) }.joined()
-        let file = taskDirectory.appendingPathComponent("\(digest).json")
+        let file = directory.appendingPathComponent("\(digest).json")
+        if FileManager.default.fileExists(atPath: file.path) {
+            return
+        }
         let label = "\(target.project.split(separator: "/").last ?? "") \(target.kind == "merge_requests" ? "!" : "#")\(target.number)"
         let task: [String: Any] = ["title": label, "link": target.link,
             "directory": FileManager.default.homeDirectoryForCurrentUser.path, "python": "",
@@ -233,17 +433,22 @@ enum NativeWorker {
     }
 
     static func sync(host: String) throws {
-        let client = try GitLab(host: host)
+        try sync(client: GitLab(host: host), directory: taskDirectory)
+    }
+
+    static func sync(client: GitLab, directory: URL) throws {
         let requests = try client.list("merge_requests", query: ["scope": "created_by_me", "state": "opened"])
+        var visited = try queuedLinks(in: directory)
         for request in requests {
-            guard let link = request["web_url"] as? String, let project = request["project_id"] as? Int,
-                  let iid = request["iid"] as? Int else { continue }
+            guard let link = request["web_url"] as? String, let target = try? Target(link),
+                  let project = request["project_id"] as? Int, let iid = request["iid"] as? Int,
+                  visited.insert(target.link).inserted else { continue }
             let detail = try client.object("projects/\(project)/merge_requests/\(iid)")
             guard detail["state"] as? String == "opened",
                   let head = detail["head_pipeline"] as? [String: Any],
                   let status = head["status"] as? String,
                   !["success", "canceled", "skipped"].contains(status) else { continue }
-            try enqueue(link)
+            try writeTask(target, in: directory)
         }
     }
 
@@ -259,7 +464,9 @@ enum NativeWorker {
         var lastProject = target.project
         var baseline: Int?
         var baselineChecked = Date.distantPast
-        var traces: [Int: Data] = [:]
+        var traces: [Int: TestTrace] = [:]
+        var polling = PollPolicy()
+        var idleProgress: (status: String, updatedAt: String?, finishedAt: String?)?
         while true {
             do {
                 var project = target.project
@@ -268,6 +475,10 @@ enum NativeWorker {
                 var branch: String?
                 if target.kind == "merge_requests" {
                     let mr = try client.object("projects/\(encodedProject(project))/merge_requests/\(target.number)")
+                    if ["closed", "merged"].contains(mr["state"] as? String ?? "") {
+                        emit(["status": "closed"])
+                        return
+                    }
                     title = "!\(target.number) · \(mr["title"] as? String ?? "")"
                     branch = mr["source_branch"] as? String
                     if let head = mr["head_pipeline"] as? [String: Any], let id = head["id"] as? Int {
@@ -281,18 +492,24 @@ enum NativeWorker {
                 }
                 guard let id = pipelineID else {
                     emit(["status": "discovering", "title": title ?? "等待流水线"])
-                    Thread.sleep(forTimeInterval: 15)
+                    polling.observed("discovering")
+                    Thread.sleep(forTimeInterval: polling.interval)
                     continue
                 }
                 if id != lastPipeline {
                     baseline = nil
                     baselineChecked = .distantPast
                     traces.removeAll()
+                    idleProgress = nil
                 }
                 lastPipeline = id
                 let prefix = "projects/\(encodedProject(project))"
                 let pipeline = try client.object("\(prefix)/pipelines/\(id)")
                 guard let status = pipeline["status"] as? String else { throw WorkerError(message: "流水线状态缺失") }
+                let idle = PollPolicy.isIdle(status)
+                let revision = (status: status, updatedAt: pipeline["updated_at"] as? String,
+                                finishedAt: pipeline["finished_at"] as? String)
+                if !idle { idleProgress = nil }
                 var output: [String: Any] = ["status": status, "pipeline": id]
                 output["branch"] = branch ?? pipeline["ref"]
                 output["title"] = title
@@ -305,7 +522,13 @@ enum NativeWorker {
                 statusOutput["status_only"] = true
                 emit(statusOutput)
                 if status == "success" { return }
+                if idle, let idleProgress, idleProgress == revision {
+                    polling.observed(status)
+                    Thread.sleep(forTimeInterval: polling.interval)
+                    continue
+                }
                 do {
+                    var traceRequestFailed = false
                     let jobs = try client.list("\(prefix)/pipelines/\(id)/jobs", query: ["include_retried": "false"])
                     let counted = jobs.filter { !($0["status"] as? String == "manual" && $0["allow_failure"] as? Bool == true) }
                     let end = ["success", "failed", "canceled", "skipped"]
@@ -325,7 +548,9 @@ enum NativeWorker {
                             output["tests_complete"] = true
                             output["tests_partial"] = false
                             emit(output)
-                            Thread.sleep(forTimeInterval: 15)
+                            if idle { idleProgress = revision }
+                            polling.observed(status)
+                            Thread.sleep(forTimeInterval: polling.interval)
                             continue
                         }
                         if baseline == nil && Date().timeIntervalSince(baselineChecked) > 120 {
@@ -333,75 +558,65 @@ enum NativeWorker {
                             baseline = previousTotal(client: client, prefix: prefix, pipeline: pipeline, shardCount: shards.count)
                         }
                         let lock = NSLock()
-                        var results: [(Int, Bool)?] = Array(repeating: nil, count: shards.count)
+                        var available = Array(repeating: false, count: shards.count)
                         var updatedTraces = traces
-                        DispatchQueue.concurrentPerform(iterations: shards.count) { index in
-                            guard let jobID = shards[index]["id"] as? Int else { return }
-                            do {
-                                let previous = traces[jobID] ?? Data()
-                                let (body, response) = try client.fetch("\(prefix)/jobs/\(jobID)/trace", range: "\(previous.count)-")
-                                let trace: Data
-                                switch response.statusCode {
-                                case 200: trace = body
-                                case 206:
-                                    let expected = "bytes \(previous.count)-"
-                                    guard response.value(forHTTPHeaderField: "Content-Range")?.hasPrefix(expected) == true else {
-                                        throw WorkerError(message: "测试日志字节范围不连续")
+                        let workerCount = min(shards.count, 3)
+                        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                            for index in stride(from: worker, to: shards.count, by: workerCount) {
+                                let shard = shards[index]
+                                guard let jobID = shard["id"] as? Int, let status = shard["status"] as? String else { continue }
+                                var trace = traces[jobID] ?? TestTrace()
+                                let terminal = end.contains(status)
+                                let readable = terminal || status == "running" || status == "canceling"
+                                let started = !terminal || shard["started_at"] is String
+                                do {
+                                    if readable, started, !trace.finished {
+                                        try autoreleasepool {
+                                            try trace.update(client: client, path: "\(prefix)/jobs/\(jobID)/trace", terminal: terminal)
+                                        }
                                     }
-                                    trace = previous + body
-                                case 416:
-                                    let header = response.value(forHTTPHeaderField: "Content-Range") ?? ""
-                                    let size = header.hasPrefix("bytes */") ? Int(header.dropFirst(8)) : nil
-                                    trace = size.map { $0 < previous.count } == true
-                                        ? try client.data("\(prefix)/jobs/\(jobID)/trace") : previous
-                                default: throw WorkerError(message: "无法读取测试日志")
+                                    lock.lock()
+                                    updatedTraces[jobID] = trace
+                                    available[index] = !terminal || !started || trace.finished
+                                    lock.unlock()
+                                } catch {
+                                    lock.lock()
+                                    traceRequestFailed = true
+                                    lock.unlock()
                                 }
-                                let result = testCount(String(decoding: trace, as: UTF8.self))
-                                lock.lock()
-                                updatedTraces[jobID] = trace
-                                results[index] = (result.count, result.complete)
-                                lock.unlock()
-                            } catch {}
+                            }
                         }
                         traces = updatedTraces.filter { shardIDs.contains($0.key) }
-                        let count = results.compactMap { $0?.0 }.reduce(0, +)
-                        let partial = results.contains { $0 == nil }
-                        let complete = !partial && results.allSatisfy { $0?.1 == true }
+                        let count = traces.values.reduce(0) { $0 + $1.count }
+                        let partial = available.contains(false)
+                        let complete = !partial && traces.count == shards.count &&
+                            traces.values.allSatisfy { $0.finalCount != nil }
                         output["tests_finished"] = count
                         output["tests_total"] = complete ? count : baseline
                         output["tests_complete"] = complete
                         output["tests_partial"] = partial
                     }
                     emit(output)
-                } catch {}
+                    if idle, output["tests_partial"] as? Bool != true { idleProgress = revision }
+                    if traceRequestFailed && !idle { polling.requestFailed() }
+                    else { polling.observed(status) }
+                } catch {
+                    if idle { polling.observed(status) }
+                    else { polling.requestFailed() }
+                }
                 if ["canceled", "skipped"].contains(status) { exit(1) }
             } catch {
                 emit(["status": "retrying", "message": error.localizedDescription])
+                polling.requestFailed()
             }
-            Thread.sleep(forTimeInterval: 15)
+            Thread.sleep(forTimeInterval: polling.interval)
         }
     }
 
     static func testCount(_ trace: String) -> (count: Int, complete: Bool) {
-        let pattern = #"\[(?:INFO|WARNING|ERROR)\]\s+Tests run: (\d+), Failures: \d+, Errors: \d+, Skipped: \d+(.*)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return (0, false) }
-        var classes: [String: Int] = [:]
-        var final: Int?
-        for line in trace.components(separatedBy: .newlines) {
-            let clean = line.replacingOccurrences(of: "\u{001B}\\[[0-9;]*m", with: "", options: .regularExpression)
-            let range = NSRange(clean.startIndex..., in: clean)
-            guard let match = regex.firstMatch(in: clean, range: range),
-                  let countRange = Range(match.range(at: 1), in: clean),
-                  let suffixRange = Range(match.range(at: 2), in: clean),
-                  let count = Int(clean[countRange]) else { continue }
-            let suffix = String(clean[suffixRange]).trimmingCharacters(in: .whitespaces)
-            if let marker = suffix.range(of: "-- in ", options: .backwards) {
-                classes[String(suffix[marker.upperBound...])] = count
-            } else if suffix.isEmpty || suffix.hasPrefix(", Flakes:") || suffix.hasPrefix("<<<") {
-                final = count
-            }
-        }
-        return (final ?? classes.values.reduce(0, +), final != nil)
+        var progress = TestTrace()
+        progress.consume(Data(trace.utf8), atEnd: true)
+        return (progress.count, progress.finalCount != nil)
     }
 
     static func reportTotal(client: GitLab, prefix: String, pipeline: Int, expectedIDs: Set<Int>) -> Int? {
